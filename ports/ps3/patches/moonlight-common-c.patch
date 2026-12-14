@@ -1,0 +1,360 @@
+diff -ruN orig/enet/unix.c new/enet/unix.c
+--- a/enet/unix.c	2026-12-13 21:16:06.157758600 +0000
++++ b/enet/unix.c	2026-12-13 21:16:09.660295900 +0000
+@@ -165,6 +165,29 @@
+ #ifndef NO_MSGAPI
+ #define NO_MSGAPI 1
+ #endif
++#elif defined(__PPU__)
++// PS3 (PSL1GHT): poll(), non-blocking via SO_NBIO (no fcntl/ioctl), no ancillary data
++#ifndef HAS_POLL
++#define HAS_POLL 1
++#endif
++#ifndef HAS_INET_PTON
++#define HAS_INET_PTON 1
++#endif
++#ifndef HAS_INET_NTOP
++#define HAS_INET_NTOP 1
++#endif
++#ifndef HAS_SOCKLEN_T
++#define HAS_SOCKLEN_T 1
++#endif
++#ifndef HAS_GETADDRINFO
++#define HAS_GETADDRINFO 1
++#endif
++#ifndef HAS_GETNAMEINFO
++#define HAS_GETNAMEINFO 1
++#endif
++#ifndef NO_MSGAPI
++#define NO_MSGAPI 1
++#endif
+ #elif defined(__HAIKU__)
+ #ifndef HAS_POLL
+ #define HAS_POLL 1
+diff -ruN orig/src/PlatformCrypto.c new/src/PlatformCrypto.c
+--- a/src/PlatformCrypto.c	2026-12-13 21:16:07.495876400 +0000
++++ b/src/PlatformCrypto.c	2026-12-13 21:16:55.244486200 +0000
+@@ -728,89 +728,256 @@
+ 
+ #ifdef USE_PSA_CRYPTO
+ 
++// mbedTLS implementations of the pairing primitives (upstream ships stubs for the
++// PSA build). Semantics follow the OpenSSL versions below.
++#include <mbedtls/aes.h>
++#include <mbedtls/md.h>
++#include <mbedtls/pk.h>
++#include <mbedtls/x509_crt.h>
++
++struct _PLT_CERT {
++    mbedtls_x509_crt crt;
++};
++
++struct _PLT_PRIVATE_KEY {
++    mbedtls_pk_context pk;
++};
++
++static int pltRng(void* ctx, unsigned char* out, size_t len) {
++    (void)ctx;
++    return PltGenerateRandomData(out, (int)len) ? 0 : -1;
++}
++
+ bool PltHashData(int algorithm, const unsigned char* inputData, size_t inputDataLength,
+                  unsigned char* outputHash, size_t* outputHashLength) {
+-    (void)algorithm;
+-    (void)inputData;
+-    (void)inputDataLength;
+-    (void)outputHash;
+-    (void)outputHashLength;
+-    return false;
++    LC_ASSERT(inputData != NULL || inputDataLength == 0);
++    LC_ASSERT(outputHash != NULL);
++    LC_ASSERT(outputHashLength != NULL);
++
++    if (algorithm != HASH_ALGORITHM_SHA256) {
++        LC_ASSERT(false);
++        return false;
++    }
++    return psa_hash_compute(PSA_ALG_SHA_256, inputData, inputDataLength,
++                            outputHash, PSA_HASH_LENGTH(PSA_ALG_SHA_256),
++                            outputHashLength) == PSA_SUCCESS;
++}
++
++static bool aesEcbCrypt(bool encrypt, const unsigned char* key, int keyLength,
++                        const unsigned char* inputData, size_t inputDataLength,
++                        unsigned char* outputData, size_t* outputDataLength) {
++    mbedtls_aes_context aes;
++    bool ok = true;
++
++    LC_ASSERT(key != NULL);
++    LC_ASSERT(keyLength == 16);
++    LC_ASSERT(inputData != NULL);
++    LC_ASSERT(outputData != NULL);
++    LC_ASSERT(outputDataLength != NULL);
++
++    if (inputDataLength == 0 || (inputDataLength % 16) != 0) {
++        return false;
++    }
++
++    mbedtls_aes_init(&aes);
++    if ((encrypt ? mbedtls_aes_setkey_enc(&aes, key, (unsigned int)keyLength * 8)
++                 : mbedtls_aes_setkey_dec(&aes, key, (unsigned int)keyLength * 8)) != 0) {
++        mbedtls_aes_free(&aes);
++        return false;
++    }
++    for (size_t i = 0; i < inputDataLength && ok; i += 16) {
++        ok = mbedtls_aes_crypt_ecb(&aes, encrypt ? MBEDTLS_AES_ENCRYPT : MBEDTLS_AES_DECRYPT,
++                                   inputData + i, outputData + i) == 0;
++    }
++    mbedtls_aes_free(&aes);
++    if (!ok) {
++        return false;
++    }
++    *outputDataLength = inputDataLength;
++    return true;
+ }
+ 
+ bool PltEncryptAesEcb(const unsigned char* key, int keyLength,
+                       const unsigned char* inputData, size_t inputDataLength,
+                       unsigned char* outputData, size_t* outputDataLength) {
+-    (void)key;
+-    (void)keyLength;
+-    (void)inputData;
+-    (void)inputDataLength;
+-    (void)outputData;
+-    (void)outputDataLength;
+-    return false;
++    return aesEcbCrypt(true, key, keyLength, inputData, inputDataLength, outputData, outputDataLength);
+ }
+ 
+ bool PltDecryptAesEcb(const unsigned char* key, int keyLength,
+                       const unsigned char* inputData, size_t inputDataLength,
+                       unsigned char* outputData, size_t* outputDataLength) {
+-    (void)key;
+-    (void)keyLength;
+-    (void)inputData;
+-    (void)inputDataLength;
+-    (void)outputData;
+-    (void)outputDataLength;
+-    return false;
++    return aesEcbCrypt(false, key, keyLength, inputData, inputDataLength, outputData, outputDataLength);
++}
++
++// mbedTLS parses PEM only from a NUL-terminated buffer whose length includes the NUL.
++static unsigned char* copyPemWithNul(const char* pem, size_t pemLength) {
++    unsigned char* buf = malloc(pemLength + 1);
++    if (buf != NULL) {
++        memcpy(buf, pem, pemLength);
++        buf[pemLength] = 0;
++    }
++    return buf;
+ }
+ 
+ PPLT_CERT PltParsePemCertificate(const char* certPem, size_t certPemLength) {
+-    (void)certPem;
+-    (void)certPemLength;
+-    return NULL;
++    PPLT_CERT cert;
++    unsigned char* buf;
++    int err;
++
++    LC_ASSERT(certPem != NULL);
++    LC_ASSERT(certPemLength > 0);
++    if (certPem == NULL || certPemLength == 0) {
++        return NULL;
++    }
++
++    buf = copyPemWithNul(certPem, certPemLength);
++    cert = malloc(sizeof(*cert));
++    if (buf == NULL || cert == NULL) {
++        free(buf);
++        free(cert);
++        return NULL;
++    }
++    mbedtls_x509_crt_init(&cert->crt);
++    err = mbedtls_x509_crt_parse(&cert->crt, buf, certPemLength + 1);
++    free(buf);
++    if (err != 0) {
++        mbedtls_x509_crt_free(&cert->crt);
++        free(cert);
++        return NULL;
++    }
++    return cert;
+ }
+ 
+ void PltFreeCertificate(PPLT_CERT cert) {
+-    (void)cert;
++    if (cert == NULL) {
++        return;
++    }
++    mbedtls_x509_crt_free(&cert->crt);
++    free(cert);
+ }
+ 
+ bool PltGetCertSignature(PPLT_CERT cert, unsigned char** signature, size_t* signatureLength) {
+-    (void)cert;
+-    (void)signature;
+-    (void)signatureLength;
+-    return false;
++    unsigned char* copy;
++
++    LC_ASSERT(cert != NULL);
++    LC_ASSERT(signature != NULL);
++    LC_ASSERT(signatureLength != NULL);
++
++    if (cert->crt.MBEDTLS_PRIVATE(sig).len == 0) {
++        return false;
++    }
++    copy = malloc(cert->crt.MBEDTLS_PRIVATE(sig).len);
++    if (copy == NULL) {
++        return false;
++    }
++    memcpy(copy, cert->crt.MBEDTLS_PRIVATE(sig).p, cert->crt.MBEDTLS_PRIVATE(sig).len);
++    *signature = copy;
++    *signatureLength = cert->crt.MBEDTLS_PRIVATE(sig).len;
++    return true;
+ }
+ 
+ PPLT_PRIVATE_KEY PltParsePemPrivateKey(const char* keyPem, size_t keyPemLength) {
+-    (void)keyPem;
+-    (void)keyPemLength;
+-    return NULL;
++    PPLT_PRIVATE_KEY key;
++    unsigned char* buf;
++    int err;
++
++    LC_ASSERT(keyPem != NULL);
++    LC_ASSERT(keyPemLength > 0);
++    if (keyPem == NULL || keyPemLength == 0) {
++        return NULL;
++    }
++
++    buf = copyPemWithNul(keyPem, keyPemLength);
++    key = malloc(sizeof(*key));
++    if (buf == NULL || key == NULL) {
++        free(buf);
++        free(key);
++        return NULL;
++    }
++    mbedtls_pk_init(&key->pk);
++    err = mbedtls_pk_parse_key(&key->pk, buf, keyPemLength + 1, NULL, 0, pltRng, NULL);
++    PltSecureZero(buf, keyPemLength);
++    free(buf);
++    if (err != 0) {
++        mbedtls_pk_free(&key->pk);
++        free(key);
++        return NULL;
++    }
++    return key;
+ }
+ 
+ void PltFreePrivateKey(PPLT_PRIVATE_KEY key) {
+-    (void)key;
++    if (key == NULL) {
++        return;
++    }
++    mbedtls_pk_free(&key->pk);
++    free(key);
++}
++
++static bool hashForSignature(mbedtls_md_type_t md, const unsigned char* data, size_t dataLength,
++                             unsigned char* hash, size_t* hashLength) {
++    const mbedtls_md_info_t* info = mbedtls_md_info_from_type(md);
++    if (info == NULL || mbedtls_md(info, data, dataLength, hash) != 0) {
++        return false;
++    }
++    *hashLength = mbedtls_md_get_size(info);
++    return true;
+ }
+ 
+ bool PltSignData(PPLT_PRIVATE_KEY key,
+                  const unsigned char* data, size_t dataLength,
+                  unsigned char** signature, size_t* signatureLength) {
+-    (void)key;
+-    (void)data;
+-    (void)dataLength;
+-    (void)signature;
+-    (void)signatureLength;
+-    return false;
++    unsigned char hash[MBEDTLS_MD_MAX_SIZE];
++    size_t hashLength;
++    unsigned char* sigBuf;
++    size_t sigLen = 0;
++
++    LC_ASSERT(key != NULL);
++    LC_ASSERT(data != NULL || dataLength == 0);
++    LC_ASSERT(signature != NULL);
++    LC_ASSERT(signatureLength != NULL);
++
++    // RSA and ECDSA keys sign SHA-256 digests (OpenSSL's default digest for both).
++    if (!hashForSignature(MBEDTLS_MD_SHA256, data, dataLength, hash, &hashLength)) {
++        return false;
++    }
++    sigBuf = malloc(MBEDTLS_PK_SIGNATURE_MAX_SIZE);
++    if (sigBuf == NULL) {
++        return false;
++    }
++    if (mbedtls_pk_sign(&key->pk, MBEDTLS_MD_SHA256, hash, hashLength,
++                        sigBuf, MBEDTLS_PK_SIGNATURE_MAX_SIZE, &sigLen, pltRng, NULL) != 0 || sigLen == 0) {
++        free(sigBuf);
++        return false;
++    }
++    *signature = sigBuf;
++    *signatureLength = sigLen;
++    return true;
+ }
+ 
+ bool PltVerifySignature(PPLT_CERT cert,
+                         const unsigned char* data, size_t dataLength,
+                         const unsigned char* signature, size_t signatureLength) {
+-    (void)cert;
+-    (void)data;
+-    (void)dataLength;
+-    (void)signature;
+-    (void)signatureLength;
++    static const mbedtls_md_type_t candidates[] = { MBEDTLS_MD_SHA256, MBEDTLS_MD_SHA384, MBEDTLS_MD_SHA512 };
++
++    LC_ASSERT(cert != NULL);
++    LC_ASSERT(data != NULL || dataLength == 0);
++    LC_ASSERT(signature != NULL);
++
++    if (signatureLength == 0) {
++        return false;
++    }
++    for (size_t i = 0; i < sizeof(candidates) / sizeof(candidates[0]); i++) {
++        unsigned char hash[MBEDTLS_MD_MAX_SIZE];
++        size_t hashLength;
++        if (hashForSignature(candidates[i], data, dataLength, hash, &hashLength) &&
++            mbedtls_pk_verify(&cert->crt.pk, candidates[i], hash, hashLength,
++                              signature, signatureLength) == 0) {
++            return true;
++        }
++    }
+     return false;
+ }
+-
+ #else /* OpenSSL */
+ 
+ struct _PLT_CERT {
+diff -ruN orig/src/PlatformSockets.c new/src/PlatformSockets.c
+--- a/src/PlatformSockets.c	2026-12-13 21:16:07.560976300 +0000
++++ b/src/PlatformSockets.c	2026-12-13 21:16:09.697943800 +0000
+@@ -406,7 +406,7 @@
+ }
+ 
+ int setSocketNonBlocking(SOCKET s, bool enabled) {
+-#if defined(__vita__) || defined(__HAIKU__)
++#if defined(__vita__) || defined(__HAIKU__) || defined(__PPU__)
+     int val = enabled ? 1 : 0;
+     return setsockopt(s, SOL_SOCKET, SO_NONBLOCK, (char*)&val, sizeof(val));
+ #elif defined(O_NONBLOCK) && !defined(NXDK)
+@@ -1009,8 +1009,8 @@
+ #if defined(LC_WINDOWS) && !defined(NXDK)
+     WSADATA data;
+     return WSAStartup(MAKEWORD(2, 0), &data);
+-#elif defined(__vita__) || defined(__WIIU__) || defined(__3DS__)
+-    return 0; // already initialized
++#elif defined(__vita__) || defined(__WIIU__) || defined(__3DS__) || defined(__PPU__)
++    return 0; // already initialized (the PS3 has no SIGPIPE)
+ #elif defined(LC_POSIX) && !defined(LC_CHROME)
+     // Disable SIGPIPE signals to avoid us getting
+     // killed when a socket gets an EPIPE error

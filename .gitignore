@@ -1,0 +1,12 @@
+ref/
+build/
+*.elf
+*.self
+*.pkg
+*.map
+*.h264
+clips/
+*.fake.self
+*.bak
+local/
+__pycache__/

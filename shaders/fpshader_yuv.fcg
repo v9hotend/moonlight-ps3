@@ -1,0 +1,18 @@
+// Planar YUV420 (BT.709, limited range) -> RGB. Each plane is an 8-bit texture.
+void main(float2 texcoord : TEXCOORD0,
+
+		  uniform sampler2D texY,
+		  uniform sampler2D texU,
+		  uniform sampler2D texV,
+
+		  out float4 oColor : COLOR0
+		 )
+{
+	float y = (tex2D(texY, texcoord).x - 0.0627451f) * 1.1643836f;
+	float u = tex2D(texU, texcoord).x - 0.5f;
+	float v = tex2D(texV, texcoord).x - 0.5f;
+	oColor = float4(saturate(y + 1.7927411f * v),
+	                saturate(y - 0.2132486f * u - 0.5329093f * v),
+	                saturate(y + 2.1124018f * u),
+	                1.0f);
+}
